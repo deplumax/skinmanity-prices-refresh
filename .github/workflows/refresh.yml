@@ -14,9 +14,13 @@ name: Refresh PriceEmpire prices
 
 on:
   schedule:
-    # Sparse cron — GitHub throttles frequent schedules ('*/20' fired only ~8-10×/day).
-    # A 2-hour cron fires reliably; the script loops 3 refreshes × 40 min per run.
-    - cron: '0 */2 * * *'
+    # GitHub drops scheduled runs under load, and :00 is the busiest minute of the hour.
+    # Dec 2026: '0 */2 * * *' should have fired 12×/day but fired 1-3×/day from Dec 1
+    # (the Worker's pe-usage counter: ~840 PriceEmpire requests in 30 days out of 10k, and
+    # prices in the app barely moved). Now: two off-the-hour crons, and each run that does
+    # fire loops for ~5 h (see REFRESH_ITERATIONS) so one fire covers the gap to the next.
+    - cron: '17 */2 * * *'
+    - cron: '43 1-23/4 * * *'
   workflow_dispatch:
     inputs:
       only_dota:
@@ -24,13 +28,19 @@ on:
         type: boolean
         default: false
 
+# One refresh loop at a time: a fire that lands while a loop is running waits for it
+# instead of doubling the PriceEmpire spend.
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+
 permissions:
   contents: write   # keepalive empty commit (see last step)
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -47,8 +57,13 @@ jobs:
           # shares the same key and that cost grows with the user base.
           # See scripts/refresh-pricempire.mjs for the full budget math);
           # manual dispatch: single quick refresh
-          REFRESH_ITERATIONS: ${{ github.event_name == 'schedule' && '3' || '1' }}
-          REFRESH_INTERVAL_MIN: '40'
+          # Dec 2026: 10 refreshes × 30 min (~5 h) per fire. Fires arrive 1-12×/day, so
+          # this is ~10-48 refreshes/day × ~3 requests ≈ 1-4.3k requests/month — inside
+          # the 10k quota with the Worker's own traffic (~60/month) on top. The script and
+          # the Worker still abort on a 429 limit_exceeded, so a bad month cannot freeze
+          # prices for days like August did.
+          REFRESH_ITERATIONS: ${{ github.event_name == 'schedule' && '10' || '1' }}
+          REFRESH_INTERVAL_MIN: '30'
         run: node scripts/refresh-pricempire.mjs
       # Dota 2 (Oct 2026): one PriceEmpire request per run, written to dota_market_prices via
       # the Worker's /pe-upsert?game=dota2. Runs once per cron fire (not looped like CS2):
