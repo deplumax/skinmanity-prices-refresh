@@ -338,11 +338,25 @@ async function upsertRows(rows) {
     }
   } else {
     // No service key → write through the Worker (/pe-upsert), same token as /pe-bulk.
-    for (const part of chunk(rows, CHUNK)) {
-      await upsertChunkViaWorker(part);
-      written += part.length;
+    // A chunk that keeps hitting Postgres' statement timeout (57014) is split in halves and
+    // retried, down to 25 rows; a piece that still fails is skipped and counted, and the run
+    // only fails when more than a fifth of the rows could not be written (Dec 14 2026: one
+    // Dota chunk of 500 timed out 3x and the FATAL threw away the remaining 32k rows and
+    // marked the run failed).
+    let failed = 0;
+    const write = async (part) => {
+      try { await upsertChunkViaWorker(part); written += part.length; }
+      catch (e) {
+        if (e.noRetry || /quota|limit_exceeded/i.test(e.message)) throw e;
+        if (part.length > 25) { const h = Math.ceil(part.length / 2); await write(part.slice(0, h)); await write(part.slice(h)); return; }
+        failed += part.length;
+        console.warn(`  skipped ${part.length} rows after retries: ${e.message.slice(0, 120)}`);
+      }
       process.stdout.write(`\r  upserted ${written}/${rows.length} (via worker)`);
-    }
+    };
+    for (const part of chunk(rows, IS_DOTA ? 200 : CHUNK)) await write(part);
+    if (failed) console.warn(`\n  ${failed} rows not written this run`);
+    if (failed > rows.length / 5) throw new Error(`upsert: ${failed}/${rows.length} rows failed`);
   }
   process.stdout.write('\n');
   if (upsertStats.skipped || upsertStats.droppedPrices) {

@@ -27,6 +27,10 @@ on:
         description: 'Only refresh Dota 2 prices (skip CS2 — saves 3 PriceEmpire requests)'
         type: boolean
         default: false
+      loop:
+        description: 'Run the long 10x30 min loop (what the chain uses)'
+        type: boolean
+        default: false
 
 # One refresh loop at a time: a fire that lands while a loop is running waits for it
 # instead of doubling the PriceEmpire spend.
@@ -36,6 +40,7 @@ concurrency:
 
 permissions:
   contents: write   # keepalive empty commit (see last step)
+  actions: write    # the next loop dispatches itself (see 'Chain the next loop')
 
 jobs:
   refresh:
@@ -47,6 +52,7 @@ jobs:
         with:
           node-version: '22'
       - name: Refresh prices
+        id: cs
         if: ${{ !inputs.only_dota }}
         env:
           PE_PROXY_TOKEN: ${{ secrets.PE_PROXY_TOKEN }}
@@ -62,7 +68,7 @@ jobs:
           # the 10k quota with the Worker's own traffic (~60/month) on top. The script and
           # the Worker still abort on a 429 limit_exceeded, so a bad month cannot freeze
           # prices for days like August did.
-          REFRESH_ITERATIONS: ${{ github.event_name == 'schedule' && '10' || '1' }}
+          REFRESH_ITERATIONS: ${{ (github.event_name == 'schedule' || inputs.loop) && '10' || '1' }}
           REFRESH_INTERVAL_MIN: '30'
         run: node scripts/refresh-pricempire.mjs
       # Dota 2 (Oct 2026): one PriceEmpire request per run, written to dota_market_prices via
@@ -74,6 +80,19 @@ jobs:
         env:
           PE_PROXY_TOKEN: ${{ secrets.PE_PROXY_TOKEN }}
         run: node scripts/refresh-pricempire.mjs --game dota2
+      # Self-chaining (Dec 14 2026): after the crons were moved off the hour, GitHub still fired
+      # NONE of them for 27 h (13 Dec 09:18 -> 14 Dec 12:00), so prices froze again. A loop that
+      # finished well starts the next one itself (workflow_dispatch is the one event a
+      # GITHUB_TOKEN may trigger), so refreshes no longer depend on GitHub's scheduler; the crons
+      # stay as the restart if a chain ever breaks. Only after a CS2 loop that SUCCEEDED: a
+      # broken script or a blown PriceEmpire quota must not spin up run after run. The
+      # concurrency group keeps it to one loop at a time (~48 refreshes/day, ~4.3k PE requests
+      # a month, inside the 10k quota).
+      - name: Chain the next loop
+        if: ${{ !cancelled() && steps.cs.outcome == 'success' && (github.event_name == 'schedule' || inputs.loop) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run refresh.yml --repo "$GITHUB_REPOSITORY" --ref main -f loop=true
       # GitHub auto-disables scheduled workflows after 60 days without repo activity.
       # Push an empty commit when the last commit is >45 days old to reset that timer.
       - name: Keepalive
